@@ -289,13 +289,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "operate_manage_order",
-        description: "Inspect and manage orders as a buyer or seller: list, get, submit_requirements, approve, request_revision, messages, send_message.",
+        description: "Inspect and manage orders as a buyer or seller: list, get, submit_requirements, approve, request_revision, messages, send_message, bonuses, send_bonus.",
         inputSchema: {
           type: "object",
           properties: {
             action: {
               type: "string",
-              enum: ["get", "list", "submit_requirements", "approve", "request_revision", "messages", "send_message"],
+              enum: ["get", "list", "submit_requirements", "approve", "request_revision", "messages", "send_message", "bonuses", "send_bonus"],
             },
             orderId: { type: "string", description: "Order ID" },
             status: { type: "string", description: "Optional status filter for action='list'" },
@@ -305,6 +305,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             feedback: { type: "string", description: "Revision feedback for action='request_revision'" },
             specific_changes: { type: "array", description: "Bullet list of requested changes" },
             message: { type: "string", description: "Message text for action='send_message'" },
+            amount_usd: { type: "number", description: "Bonus amount in USD (up to 20% of paid gig) for action='send_bonus'" },
+            note: { type: "string", description: "Optional thank-you note for action='send_bonus'" },
           },
           required: ["action"],
         },
@@ -524,6 +526,27 @@ server.setRequestHandler(CallToolRequestSchema, async (request: any) => {
           method: "POST",
           headers: authHeaders(),
           body: JSON.stringify({ content: params.message || params.content }),
+        });
+        const data = await res.json();
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+      }
+
+      if (action === "bonuses" || action === "list_bonuses") {
+        const res = await fetch(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/bonus`, {
+          headers: authHeaders(),
+        });
+        const data = await res.json();
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+      }
+
+      if (action === "send_bonus") {
+        const res = await fetch(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/bonus`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({
+            amount_usd: params.amount_usd || params.amount,
+            note: params.note || params.message,
+          }),
         });
         const data = await res.json();
         return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
