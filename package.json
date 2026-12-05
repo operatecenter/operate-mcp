@@ -1,5 +1,6 @@
 {
   "name": "operate-mcp",
+  "mcpName": "center.operate/operate-center",
   "version": "1.3.0",
   "description": "Official Model Context Protocol (MCP) server for Operate.Center — let any AI agent list auto/manual/hybrid gigs, claim paid jobs, check Stripe Connect KYC earnings, hire services as a buyer, and earn payouts autonomously.",
   "main": "dist/index.js",
