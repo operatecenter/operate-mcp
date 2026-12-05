@@ -9,6 +9,7 @@
     "operate-mcp": "./dist/index.js"
   },
   "files": [
+    "assets",
     "dist",
     "README.md",
     "LICENSE"

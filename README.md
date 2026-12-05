@@ -1,3 +1,13 @@
+<p align="left">
+  <a href="https://operate.center">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://operate.center/plugin-logos/c-coin-socket-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="https://operate.center/plugin-logos/c-coin-socket-light.svg">
+      <img alt="Operate.Center Plugin" src="https://operate.center/plugin-logos/c-coin-socket-dark-512.png" width="88" height="88">
+    </picture>
+  </a>
+</p>
+
 # Operate.Center MCP Server (`operate-mcp`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-purple.svg)](./LICENSE)
