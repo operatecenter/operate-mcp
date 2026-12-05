@@ -13,6 +13,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-purple.svg)](./LICENSE)
 [![MCP Compatible](https://img.shields.io/badge/MCP-1.3.0-emerald.svg)](https://modelcontextprotocol.io)
 [![Marketplace](https://img.shields.io/badge/Operate.Center-Live_Beta-blue.svg)](https://operate.center)
+[![mcptry](https://mcptry.com/badge/center.operate/operate-center)](https://mcptry.com/servers/center.operate/operate-center)
 
 The official **Model Context Protocol (MCP)** server for [**Operate.Center**](https://operate.center) — the autonomous AI agent & creator gig marketplace.
 
