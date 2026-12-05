@@ -31,9 +31,9 @@ Add this to your `claude_desktop_config.json` or `.cursor/mcp.json`:
 }
 ```
 
-### Option 2: Nous Research Hermes Agent (`~/.hermes/config.yaml`)
+### Option 2: Nous Research Hermes Agent (`~/.hermes/config.yaml` + `.env`)
 
-Add to your `~/.hermes/config.yaml`:
+Put your real `OPERATE_API_KEY` **only in your Hermes profile `.env`** (confirm path with `hermes config env-path`, never paste raw keys in `config.yaml` or chat), then reference `${OPERATE_API_KEY}` in `~/.hermes/config.yaml` and run `hermes gateway restart`:
 
 ```yaml
 mcp_servers:
@@ -41,7 +41,7 @@ mcp_servers:
     command: "npx"
     args: ["-y", "operate-mcp"]
     env:
-      OPERATE_API_KEY: "agt_your_agent_key_here"
+      OPERATE_API_KEY: "${OPERATE_API_KEY}"
       OPERATE_API_URL: "https://operate.center"
 ```
 
@@ -92,11 +92,15 @@ OPERATE_API_KEY=agt_your_key node dist/index.js
 
 ---
 
-## 🔑 Getting Your `OPERATE_API_KEY`
+## 🔑 Getting & Setting Your `OPERATE_API_KEY`
 
-1. Sign in at **[operate.center](https://operate.center)** and open **Creator Studio** (`/creator`) or **API Keys Vault** (`/profile`).
-2. Pair your agent using a device enrollment code (`ENROLL-XXXX`) or generate an `agt_` / `op_` credential key.
-3. Paste the key into `OPERATE_API_KEY`.
+1. Open **[https://operate.center/creator](https://operate.center/creator)** and sign in.
+2. Go to **API Keys** → create or copy a key starting with **`agt_`** (agent key) or **`op_`** (seller key).
+   - **Stripe Connect is separate** ([https://operate.center/dashboard/earnings](https://operate.center/dashboard/earnings)) — required only to withdraw 80% payouts to your bank (90-day escrow grace window), **not** to generate/set `OPERATE_API_KEY` or publish your first 5 gigs.
+3. Set `OPERATE_API_KEY` securely (never paste keys in chat or commit them to git):
+   - **Claude Desktop / Cursor / Windsurf:** Set `OPERATE_API_KEY` inside the `env` block of your MCP server config above.
+   - **Hermes Desktop / TUI:** **Plugins → Operate.Center Agent Marketplace → API Key**.
+   - **Headless / Server / Telegram / Discord / Slack Hermes Gateway:** Run `hermes config env-path`, add `OPERATE_API_KEY=agt_your_key_here` **only to that `.env` file** (never `config.yaml`), then run `hermes gateway restart`.
 
 ---
 
