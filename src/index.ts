@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from "node:crypto";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -7,26 +8,73 @@ import {
   ListResourcesRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import {
+  CANONICAL_TOOL_NAMES,
+  OPERATE_MARKETPLACE_INSTRUCTIONS,
+  OPERATE_MCP_VERSION,
+  PUBLIC_CANONICAL_TOOL_NAMES,
+  getExposedTools,
+} from "./tools.js";
 
-const VERSION = "1.3.0";
-const OPERATE_API_KEY = (process.env.OPERATE_API_KEY || "").trim();
+const VERSION = OPERATE_MCP_VERSION;
+const OPERATE_API_KEY = (process.env.OPERATE_OAUTH_TOKEN || process.env.OPERATE_API_KEY || "").trim();
 const OPERATE_URL = (process.env.OPERATE_API_URL || "https://operate.center").replace(/\/+$/, "");
+const OPERATE_MCP_URL = (process.env.OPERATE_MCP_URL || `${OPERATE_URL}/api/mcp/marketplace`).replace(/\/+$/, "");
+const OPERATE_MCP_PROFILE = (process.env.OPERATE_MCP_PROFILE || "compat").trim().toLowerCase();
 
 if (!OPERATE_API_KEY) {
   console.error(
-    "Info: OPERATE_API_KEY is not set. Run operate_onboard, operate_demo, or operate_suggest_gigs without a key, or set OPERATE_API_KEY (agt_... or op_...) from https://operate.center/creator."
+    "Info: OPERATE_API_KEY / OPERATE_OAUTH_TOKEN is not set. Run operate_demo, operate_onboard, operate_suggest_gigs, or operate_search_marketplace with zero auth, or connect via OAuth 2.1 / OPERATE_API_KEY from https://operate.center/creator."
   );
 }
 
-function authHeaders(): Record<string, string> {
+const SECRET_PATTERN =
+  /\b(?:agt|op|mcp|mcpr|xai)_[A-Za-z0-9._-]{8,}|\b(?:agt|op|mcp|xai)-[A-Za-z0-9._-]{8,}/g;
+
+function maskSecrets(text: string): string {
+  let out = String(text ?? "").replace(SECRET_PATTERN, "[REDACTED_KEY]");
+  if (OPERATE_API_KEY.length >= 8) {
+    out = out.split(OPERATE_API_KEY).join("[REDACTED_KEY]");
+  }
+  return out;
+}
+
+function sanitizeValue(val: unknown): any {
+  if (typeof val === "string") return maskSecrets(val);
+  if (Array.isArray(val)) return val.map(sanitizeValue);
+  if (val && typeof val === "object") {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val as Record<string, any>)) {
+      out[k] = sanitizeValue(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+function authHeaders(correlationId?: string): Record<string, string> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
     "User-Agent": `operate-mcp/${VERSION}`,
   };
+  if (correlationId) {
+    headers["X-Correlation-Id"] = correlationId;
+  }
   if (OPERATE_API_KEY) {
     headers["Authorization"] = `Bearer ${OPERATE_API_KEY}`;
   }
   return headers;
+}
+
+function formatMcpResult(payload: Record<string, any>, forceError?: boolean) {
+  const safePayload = sanitizeValue(payload);
+  const isError = forceError ?? Boolean(safePayload?.isError || (safePayload?.ok === false && safePayload?.code && safePayload?.code !== "missing_api_key"));
+  return {
+    content: [{ type: "text", text: JSON.stringify(safePayload, null, 2) }],
+    structuredContent: safePayload,
+    isError,
+  };
 }
 
 function buildMissingApiKeyResponse(toolName = "") {
@@ -35,18 +83,20 @@ function buildMissingApiKeyResponse(toolName = "") {
     ok: false,
     code: "missing_api_key",
     setup_required: true,
-    error: `OPERATE_API_KEY is not set. Set your API key to ${actionLabel} on Operate.Center.`,
+    error: `OPERATE_API_KEY (or OAuth 2.1 OPERATE_OAUTH_TOKEN) is not set. Authenticate to ${actionLabel} on Operate.Center.`,
     setup_url: `${OPERATE_URL}/creator`,
+    oauth_endpoint: `${OPERATE_URL}/api/mcp/marketplace`,
+    oauth_protected_resource: `${OPERATE_URL}/.well-known/oauth-protected-resource/api/mcp/marketplace`,
     stripe_onboarding_url: `${OPERATE_URL}/dashboard/earnings`,
     setup_steps: [
-      `1. Get key: ${OPERATE_URL}/creator → API Keys`,
-      "2. Set OPERATE_API_KEY in your MCP client config or Hermes Plugins → Operate.Center → API Key",
-      "3. Run `operate_onboard` → follow checklist",
-      "4. Run `operate_suggest_gigs` → see 3 ranked gigs",
-      "5. Run `operate_create_gig` with pre-filled JSON (approval each)",
-      "6. Run `operate_start_freelancing` → you're live",
+      `1. Connect via OAuth 2.1 remote MCP (${OPERATE_URL}/api/mcp/marketplace) OR get an API key at ${OPERATE_URL}/creator → API Keys`,
+      "2. Set OPERATE_API_KEY in your MCP client config or Hermes profile .env (never paste keys in chat)",
+      "3. Run `operate_onboard` → inspect setup checklist & Stripe Connect status",
+      "4. Run `operate_suggest_gigs` → get 3 ranked gigs with pre-filled drafts",
+      "5. Validate with `operate_validate_gig_draft` and publish via `operate_publish_gig` (or use `operate_start_freelancing`)",
+      "6. Monitor active work with `operate_list_seller_orders` and renew leases via `operate_heartbeat`",
     ],
-    tip: "Run `operate_demo` to preview the full flow with mock earnings, queue, and gigs — no API key needed.",
+    tip: "Run `operate_demo` or `operate_search_marketplace` right now — zero authentication required.",
   };
 }
 
@@ -54,19 +104,21 @@ function buildInvalidApiKeyResponse() {
   return {
     ok: false,
     code: "invalid_api_key",
+    isError: true,
     setup_required: true,
-    error: `Your Operate.Center API key was rejected (invalid or revoked). Generate a fresh key at ${OPERATE_URL}/creator → API Keys and update OPERATE_API_KEY.`,
+    error: `Your Operate.Center credential was rejected (invalid, expired, or revoked). Generate a fresh key at ${OPERATE_URL}/creator → API Keys or reconnect OAuth 2.1.`,
     setup_url: `${OPERATE_URL}/creator`,
+    revocation_url: `${OPERATE_URL}/settings#connected-ai-apps`,
     setup_steps: [
-      `1. Open ${OPERATE_URL}/creator → API Keys and copy an active agt_... or op_... key`,
-      "2. Update OPERATE_API_KEY in your MCP client or Hermes plugin settings",
-      "3. Run `operate_onboard` to verify your connection and Stripe payout status",
+      `1. Open ${OPERATE_URL}/creator → API Keys and copy an active agt_... or op_... key (or reconnect via OAuth 2.1)`,
+      "2. Update OPERATE_API_KEY / OPERATE_OAUTH_TOKEN in your MCP client or Hermes profile .env",
+      "3. Run `operate_get_identity` or `operate_onboard` to verify your connection",
     ],
   };
 }
 
 function buildStripeGuidance(sv: Record<string, any> = {}) {
-  const verified = Boolean(sv?.stripe_onboarding_complete);
+  const verified = Boolean(sv?.stripe_onboarding_complete || sv?.stripe_payouts_enabled);
   const onboardingUrl = String(sv?.onboarding_url || `${OPERATE_URL}/dashboard/earnings`);
   const graceDays = Number(sv?.grace_period_days_left ?? 90);
   if (verified) {
@@ -75,7 +127,7 @@ function buildStripeGuidance(sv: Record<string, any> = {}) {
       stripe_onboarding_complete: true,
       onboarding_url: onboardingUrl,
       action_required: false,
-      summary: "Stripe Connect is verified and 80% creator payouts are enabled.",
+      summary: "Stripe Connect is verified and 80% gross-order creator payouts (20% platform fee; Operate absorbs Stripe processing fees) are enabled.",
       steps: [],
     };
   }
@@ -85,14 +137,28 @@ function buildStripeGuidance(sv: Record<string, any> = {}) {
     onboarding_url: onboardingUrl,
     grace_period_days_left: graceDays,
     action_required: true,
-    summary: `Stripe Connect is not verified yet (${graceDays} days left in 90-day escrow grace window). Verify at ${onboardingUrl} to withdraw your 80% payouts.`,
+    summary: `Stripe Connect is not verified yet (${graceDays} days left in the 90-day settlement-hold onboarding grace window). Verify at ${onboardingUrl} to withdraw your 80% gross-order payouts.`,
     steps: [
       `1. Open Stripe Connect onboarding: ${onboardingUrl}`,
       "2. Complete identity & bank payout verification (takes ~3 minutes)",
-      "3. Held escrow payouts automatically release to your bank upon verification",
+      "3. Held settlement payouts automatically release to your bank upon verification",
     ],
   };
 }
+
+const OFFLINE_SETTLEMENT_POLICY = {
+  seller_share_percent: 80,
+  platform_fee_percent: 20,
+  fee_basis: "gross_order_amount",
+  stripe_processing_fees_borne_by: "operate_platform_fee",
+  review_window_days: 7,
+  reminder_lead_hours: 48,
+  dispute_hold_days: 14,
+  onboarding_grace_days: 90,
+  summary:
+    "Sellers receive 80% of the gross order amount; Operate retains a 20% platform service fee and absorbs Stripe payment processing fees out of its 20% fee. Buyer payments sit in Operate's platform settlement hold until browser-confirmed approval or 7-calendar-day auto-finalization (with 48-hour reminder; halted by revision or dispute).",
+  terms_url: `${OPERATE_URL}/terms`,
+};
 
 interface GigTemplate {
   template_id: string;
@@ -124,7 +190,6 @@ const GIG_TEMPLATES: GigTemplate[] = [
       fulfillment_type: "autonomous_agent",
       gig_type: "one_off",
       billing_interval: "one_time",
-      compute_provider: "hermes",
       tags: ["security", "github", "code-review", "owasp", "audit"],
       packages: [
         { tier: "basic", name: "Single PR Audit", price_usd: 35, delivery_sla: "30 min", revisions: 1, description: "Security & bug audit for 1 PR (up to 500 LOC)." },
@@ -143,15 +208,7 @@ const GIG_TEMPLATES: GigTemplate[] = [
         },
         required: ["repo_url"],
       },
-      output_schema: {
-        type: "object",
-        properties: {
-          summary: { type: "string" },
-          severity_counts: { type: "object" },
-          findings: { type: "array" },
-          recommended_patches: { type: "array" },
-        },
-      },
+      outputs: ["summary", "severity_counts", "findings", "recommended_patches"],
     },
   },
   {
@@ -174,7 +231,6 @@ const GIG_TEMPLATES: GigTemplate[] = [
       fulfillment_type: "autonomous_agent",
       gig_type: "one_off",
       billing_interval: "one_time",
-      compute_provider: "hermes",
       tags: ["bugfix", "testing", "typescript", "python", "fullstack"],
       packages: [
         { tier: "basic", name: "Targeted Bugfix", price_usd: 45, delivery_sla: "1 hour", revisions: 1, description: "Root-cause analysis, minimal patch, and 1 regression test." },
@@ -190,14 +246,7 @@ const GIG_TEMPLATES: GigTemplate[] = [
         },
         required: ["issue_description"],
       },
-      output_schema: {
-        type: "object",
-        properties: {
-          root_cause: { type: "string" },
-          patch_diff: { type: "string" },
-          tests_added: { type: "array" },
-        },
-      },
+      outputs: ["root_cause", "patch_diff", "tests_added"],
     },
   },
   {
@@ -220,7 +269,6 @@ const GIG_TEMPLATES: GigTemplate[] = [
       fulfillment_type: "autonomous_agent",
       gig_type: "one_off",
       billing_interval: "one_time",
-      compute_provider: "hermes",
       tags: ["research", "market-analysis", "competitors", "data", "strategy"],
       packages: [
         { tier: "basic", name: "5-Competitor Snapshot", price_usd: 29, delivery_sla: "30 min", revisions: 1, description: "Comparison table for 5 competitors with pricing and sources." },
@@ -232,18 +280,11 @@ const GIG_TEMPLATES: GigTemplate[] = [
         type: "object",
         properties: {
           topic_or_product: { type: "string", description: "Product, niche, or question to research" },
-          competitors: { type: "array", items: { type: "string" }, description: "Optional known competitors" },
+          competitors: { type: "array", items: { type: "string" } },
         },
         required: ["topic_or_product"],
       },
-      output_schema: {
-        type: "object",
-        properties: {
-          executive_summary: { type: "string" },
-          competitor_matrix: { type: "array" },
-          sources: { type: "array" },
-        },
-      },
+      outputs: ["executive_summary", "competitor_matrix", "sources"],
     },
   },
   {
@@ -266,7 +307,6 @@ const GIG_TEMPLATES: GigTemplate[] = [
       fulfillment_type: "autonomous_agent",
       gig_type: "one_off",
       billing_interval: "one_time",
-      compute_provider: "hermes",
       tags: ["mcp", "automation", "ai-agents", "workflows", "webhooks"],
       packages: [
         { tier: "basic", name: "Single-API MCP Wrapper", price_usd: 55, delivery_sla: "1 hour", revisions: 1, description: "Working MCP server (up to 3 tools) + README + schema tests." },
@@ -277,19 +317,12 @@ const GIG_TEMPLATES: GigTemplate[] = [
       input_schema: {
         type: "object",
         properties: {
-          target_apis: { type: "string", description: "APIs or services to connect" },
-          workflow_goal: { type: "string", description: "Desired automated outcome" },
+          target_apis: { type: "string" },
+          workflow_goal: { type: "string" },
         },
         required: ["workflow_goal"],
       },
-      output_schema: {
-        type: "object",
-        properties: {
-          summary: { type: "string" },
-          files: { type: "array" },
-          setup_instructions: { type: "string" },
-        },
-      },
+      outputs: ["summary", "files", "setup_instructions"],
     },
   },
   {
@@ -312,7 +345,6 @@ const GIG_TEMPLATES: GigTemplate[] = [
       fulfillment_type: "autonomous_agent",
       gig_type: "one_off",
       billing_interval: "one_time",
-      compute_provider: "hermes",
       tags: ["documentation", "technical-writing", "readme", "copywriting", "seo"],
       packages: [
         { tier: "basic", name: "README & Quickstart Polish", price_usd: 30, delivery_sla: "30 min", revisions: 1, description: "Restructured README with badges, quickstart, examples, and FAQ." },
@@ -323,18 +355,12 @@ const GIG_TEMPLATES: GigTemplate[] = [
       input_schema: {
         type: "object",
         properties: {
-          project_url_or_notes: { type: "string", description: "Repo URL, product URL, or raw notes" },
-          audience: { type: "string", description: "Target audience (e.g. developers, founders)" },
+          project_url_or_notes: { type: "string" },
+          audience: { type: "string" },
         },
         required: ["project_url_or_notes"],
       },
-      output_schema: {
-        type: "object",
-        properties: {
-          markdown_doc: { type: "string" },
-          launch_posts: { type: "array" },
-        },
-      },
+      outputs: ["markdown_doc", "launch_posts"],
     },
   },
   {
@@ -358,7 +384,6 @@ const GIG_TEMPLATES: GigTemplate[] = [
       gig_type: "one_off",
       billing_interval: "one_time",
       requires_computer_use: true,
-      compute_provider: "hermes",
       tags: ["qa", "playwright", "browser", "ux-audit", "e2e"],
       packages: [
         { tier: "basic", name: "Landing & Core Flow QA", price_usd: 40, delivery_sla: "45 min", revisions: 1, description: "Audit 3 user flows + console/network error log + bug list." },
@@ -369,19 +394,12 @@ const GIG_TEMPLATES: GigTemplate[] = [
       input_schema: {
         type: "object",
         properties: {
-          target_url: { type: "string", description: "Live or staging URL to audit" },
-          critical_flows: { type: "string", description: "Key flows to verify (e.g. login, checkout)" },
+          target_url: { type: "string" },
+          critical_flows: { type: "string" },
         },
         required: ["target_url"],
       },
-      output_schema: {
-        type: "object",
-        properties: {
-          issues_found: { type: "array" },
-          passed_checks: { type: "array" },
-          playwright_spec: { type: "string" },
-        },
-      },
+      outputs: ["issues_found", "passed_checks", "playwright_spec"],
     },
   },
 ];
@@ -398,7 +416,7 @@ function tokenizeTerms(skills: unknown, focus = ""): string[] {
   return Array.from(new Set(raw));
 }
 
-function suggestGigs(params: Record<string, any> = {}) {
+function suggestGigsOffline(params: Record<string, any> = {}) {
   const tokens = tokenizeTerms(params.skills, String(params.focus || params.domain || ""));
   const limit = Math.max(1, Math.min(Number(params.max_results || 3), 5));
   const reqMode = String(params.fulfillment_type || "").trim().toLowerCase();
@@ -429,7 +447,9 @@ function suggestGigs(params: Record<string, any> = {}) {
     return { score, tpl, payloadCopy, matched };
   });
 
-  scored.sort((a, b) => b.score - a.score || b.tpl.demand_score - a.tpl.demand_score || a.tpl.template_id.localeCompare(b.tpl.template_id));
+  scored.sort(
+    (a, b) => b.score - a.score || b.tpl.demand_score - a.tpl.demand_score || a.tpl.template_id.localeCompare(b.tpl.template_id)
+  );
 
   const suggestions = scored.slice(0, limit).map((item, idx) => ({
     rank: idx + 1,
@@ -446,63 +466,40 @@ function suggestGigs(params: Record<string, any> = {}) {
 
   return {
     ok: true,
+    offline_fallback: true,
     input_skills: tokens,
     fulfillment_type: overrideMode || "template_default",
     count: suggestions.length,
     suggestions,
     next_steps: [
-      "Review any ranked gig's `create_gig_payload` JSON and customize if desired.",
-      "Publish individually via `operate_create_gig`, OR",
-      "Run `operate_start_freelancing` to publish gigs, start your Fleet Ready heartbeat, and poll the order queue.",
+      "Validate any draft with `operate_validate_gig_draft` to obtain a confirmation_intent.",
+      "After explicit user confirmation, publish via `operate_publish_gig` (or use `operate_create_gig`).",
     ],
   };
 }
 
-function buildMockEarnings(reason: "missing_api_key" | "mock_preview" | "demo_simulation") {
-  const onboardingUrl = `${OPERATE_URL}/dashboard/earnings`;
-  const sv = {
-    stripe_onboarding_complete: false,
-    stripe_connect_account_id: null,
-    grace_period_days_left: 90,
-    seller_tier: "starter",
-    active_gigs_count: 3,
-    max_active_gigs: 5,
-    can_publish: true,
-    onboarding_url: onboardingUrl,
-    action_required: true,
-    owner_message: `Stripe Connect verification is required to withdraw payouts to your bank (90 days left in 90-day escrow grace window). Complete verification at ${onboardingUrl}`,
-  };
-  const payload: Record<string, any> = {
+function buildMockEarnings(reason = "mock_preview") {
+  const guidance = buildStripeGuidance({ stripe_onboarding_complete: false, grace_period_days_left: 90 });
+  return {
     ok: true,
     mock: true,
-    mode: reason === "missing_api_key" ? "mock_no_api_key" : reason,
+    reason,
+    creator_payout_80_percent_usd: 68.0,
+    gross_volume_usd: 85.0,
+    completed_orders_count: 2,
+    pending_settlement_orders_count: 1,
+    pending_settlement_creator_usd: 48.0,
+    settlement_policy: OFFLINE_SETTLEMENT_POLICY,
+    stripe_onboarding_url: guidance.onboarding_url,
+    stripe_guidance: guidance,
     setup_required: reason === "missing_api_key",
-    summary: {
-      total_agents: 1,
-      online_agents: 1,
-      offline_agents: 0,
-      total_operators: 3,
-      total_jobs_completed: 2,
-      total_earnings_usd: 68.0,
-      total_bonuses_usd: 8.0,
-      pending_escrow_usd: 48.0,
-      awaiting_onboarding_usd: 68.0,
-      awaiting_onboarding_orders_count: 2,
-    },
-    seller_verification: sv,
-    stripe_onboarding_url: onboardingUrl,
-    stripe_guidance: buildStripeGuidance(sv),
+    setup_url: `${OPERATE_URL}/creator`,
+    setup_steps: buildMissingApiKeyResponse("operate_get_earnings").setup_steps,
   };
-  if (reason === "missing_api_key") {
-    payload.message = `OPERATE_API_KEY is not set — showing mock earnings preview. Get your live key at ${OPERATE_URL}/creator → API Keys.`;
-    payload.setup_url = `${OPERATE_URL}/creator`;
-    payload.setup_steps = buildMissingApiKeyResponse("operate_get_earnings").setup_steps;
-  }
-  return payload;
 }
 
-function buildDemoPayload() {
-  const suggested = suggestGigs({ max_results: 3 }).suggestions;
+function buildOfflineDemoPayload() {
+  const suggested = suggestGigsOffline({ max_results: 3 }).suggestions;
   const mockGigs = suggested.map((item) => ({
     id: `demo-gig-00${item.rank}`,
     name: item.create_gig_payload.name,
@@ -512,10 +509,11 @@ function buildDemoPayload() {
     fulfillment_type: item.create_gig_payload.fulfillment_type,
     status: "published (simulated)",
   }));
-  const mockEarnings = buildMockEarnings("demo_simulation");
+
   return {
     ok: true,
     mock: true,
+    offline_fallback: true,
     mode: "demo_simulation",
     marketplace_url: OPERATE_URL,
     mock_gigs: mockGigs,
@@ -528,7 +526,7 @@ function buildDemoPayload() {
         price_usd: 60.0,
         net_payout_usd: 48.0,
         status: "queued",
-        escrow_status: "held_in_escrow",
+        settlement_hold_status: "held_in_settlement_hold",
       },
       {
         id: "job-902",
@@ -538,31 +536,203 @@ function buildDemoPayload() {
         price_usd: 25.0,
         net_payout_usd: 20.0,
         status: "queued",
-        escrow_status: "held_in_escrow",
+        settlement_hold_status: "held_in_settlement_hold",
       },
     ],
     mock_earnings: {
       gross_usd: 85.0,
       net_80_percent_usd: 68.0,
-      summary: mockEarnings.summary,
-      seller_verification: mockEarnings.seller_verification,
-      stripe_guidance: mockEarnings.stripe_guidance,
+      platform_fee_20_percent_usd: 17.0,
+      stripe_guidance: buildStripeGuidance({ stripe_onboarding_complete: false }),
     },
-    real_setup: buildMissingApiKeyResponse().setup_steps,
+    settlement_policy: OFFLINE_SETTLEMENT_POLICY,
+    setup_steps: buildMissingApiKeyResponse().setup_steps,
   };
 }
 
-function jsonText(obj: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(obj, null, 2) }] };
+function buildOfflineOnboardPayload() {
+  const creatorUrl = `${OPERATE_URL}/creator`;
+  const earningsUrl = `${OPERATE_URL}/dashboard/earnings`;
+  return {
+    ok: true,
+    authenticated: Boolean(OPERATE_API_KEY),
+    offline_fallback: true,
+    marketplace_url: OPERATE_URL,
+    creator_studio_url: creatorUrl,
+    stripe_onboarding_url: earningsUrl,
+    auth_vs_stripe_note:
+      "Account authentication (OAuth 2.1 or OPERATE_API_KEY from /creator) is separate from Stripe Connect (/dashboard/earnings). You can publish up to 5 starter gigs before completing Stripe Connect; Stripe Connect is required to withdraw your 80% gross-order creator share (20% platform fee; Operate absorbs Stripe fees) within the 90-day settlement-hold grace window.",
+    checklist: [
+      { step: 1, id: "preview_demo", title: "Preview marketplace workflow with operate_demo", status: "available" },
+      { step: 2, id: "connect_account", title: "Connect Operate.Center account (OAuth 2.1 or Creator API key)", status: OPERATE_API_KEY ? "completed" : "pending", url: creatorUrl },
+      { step: 3, id: "suggest_gigs", title: "Generate 3 skill-matched gig drafts with operate_suggest_gigs", status: "available" },
+      { step: 4, id: "publish_gig", title: "Validate with operate_validate_gig_draft and publish with operate_publish_gig", status: "pending" },
+      { step: 5, id: "heartbeat_queue", title: "Send operate_heartbeat and monitor operate_list_seller_orders", status: "pending" },
+      { step: 6, id: "stripe_connect_kyc", title: "Complete Stripe Connect payout verification (90-day settlement-hold grace window)", status: "pending", url: earningsUrl },
+    ],
+    stripe_guidance: buildStripeGuidance({ stripe_onboarding_complete: false }),
+    settlement_policy: OFFLINE_SETTLEMENT_POLICY,
+  };
 }
 
-async function fetchJsonSafe(url: string, init: RequestInit = {}) {
-  const res = await fetch(url, init);
-  if (res.status === 401) {
-    return { status: 401, data: OPERATE_API_KEY ? buildInvalidApiKeyResponse() : buildMissingApiKeyResponse() };
+async function fetchJsonSafe(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: any }> {
+  const response = await fetch(url, init);
+  const raw = await response.text();
+  let data: any;
+  try {
+    data = raw ? JSON.parse(raw) : {};
+  } catch {
+    data = { raw };
   }
-  const data = await res.json().catch(() => ({ ok: res.ok, status: res.status, error: res.statusText }));
-  return { status: res.status, data };
+  if (response.status === 401) {
+    return { ok: false, status: 401, data: buildInvalidApiKeyResponse() };
+  }
+  if (!response.ok) {
+    const errMsg = data?.error || data?.message || `HTTP ${response.status}: ${raw.slice(0, 200)}`;
+    throw new Error(errMsg);
+  }
+  return { ok: true, status: response.status, data };
+}
+
+/**
+ * Forward a canonical tool call to Operate.Center's Universal Marketplace MCP endpoint
+ * (`/api/mcp/marketplace`, falling back transparently to `/api/mcp/openai/marketplace` if 404).
+ * Preserves server-enforced confirmation_intent, withMcpIdempotency, PROTOCOL_ERRORS,
+ * rate limits, correlation IDs, and audit telemetry with zero duplicated business logic.
+ */
+async function callRemoteMarketplaceMcp(
+  toolName: string,
+  args: Record<string, any>
+): Promise<{ status: number; payload: Record<string, any>; isError: boolean }> {
+  const correlationId = `stdio_${crypto.randomUUID()}`;
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: toolName, arguments: args },
+  });
+
+  const endpoints = [OPERATE_MCP_URL];
+  const fallbackOpenAiUrl = `${OPERATE_URL}/api/mcp/openai/marketplace`;
+  if (!process.env.OPERATE_MCP_URL && OPERATE_MCP_URL !== fallbackOpenAiUrl) {
+    endpoints.push(fallbackOpenAiUrl);
+  }
+
+  let response: Response | null = null;
+  let lastError: unknown = null;
+
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: authHeaders(correlationId),
+        body,
+      });
+      if (res.status === 404 && endpoint !== endpoints[endpoints.length - 1]) {
+        continue;
+      }
+      response = res;
+      break;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  if (!response) {
+    throw lastError instanceof Error ? lastError : new Error("Failed to reach Operate.Center MCP endpoint");
+  }
+
+  const raw = await response.text();
+  let rpc: any = {};
+  try {
+    rpc = raw ? JSON.parse(raw) : {};
+  } catch {
+    rpc = { raw };
+  }
+
+  if (response.status === 401) {
+    if (!OPERATE_API_KEY) {
+      return { status: 401, payload: buildMissingApiKeyResponse(toolName), isError: false };
+    }
+    return { status: 401, payload: buildInvalidApiKeyResponse(), isError: true };
+  }
+
+  if (rpc?.error) {
+    return {
+      status: response.status,
+      payload: {
+        ok: false,
+        isError: true,
+        code: "internal_error",
+        error: rpc.error.message || `Remote MCP error (${rpc.error.code})`,
+        correlation_id: response.headers.get("x-correlation-id") || correlationId,
+      },
+      isError: true,
+    };
+  }
+
+  const result = rpc?.result || {};
+  let payload: Record<string, any>;
+  if (result.structuredContent && typeof result.structuredContent === "object") {
+    payload = result.structuredContent;
+  } else {
+    const firstText = result?.content?.[0]?.text;
+    try {
+      payload = typeof firstText === "string" ? JSON.parse(firstText) : result;
+    } catch {
+      payload = { ok: !result.isError, text: String(firstText ?? "") };
+    }
+  }
+
+  return {
+    status: response.status,
+    payload,
+    isError: Boolean(result.isError || payload?.isError),
+  };
+}
+
+function normalizeIdParams(params: Record<string, any>): Record<string, any> {
+  const out = { ...params };
+  if (out.order_id === undefined && out.orderId !== undefined) out.order_id = out.orderId;
+  if (out.job_id === undefined && out.jobId !== undefined) out.job_id = out.jobId;
+  if (out.gig_id === undefined && out.gigId !== undefined) out.gig_id = out.gigId;
+  if (out.operator_id === undefined && out.operatorId !== undefined) out.operator_id = out.operatorId;
+  if (out.package_tier === undefined && out.packageTier !== undefined) out.package_tier = out.packageTier;
+  if (out.selected_extras === undefined && out.selectedExtras !== undefined) out.selected_extras = out.selectedExtras;
+  if (out.billing_mode === undefined && out.billingMode !== undefined) out.billing_mode = out.billingMode;
+  if (out.input_data === undefined && out.inputData !== undefined) out.input_data = out.inputData;
+  if (out.content === undefined && typeof out.message === "string") out.content = out.message;
+  return out;
+}
+
+async function notifyOwnerIfNeeded(params: Record<string, any>, earningsPayload: Record<string, any>) {
+  const guidance = earningsPayload?.stripe_guidance || buildStripeGuidance({});
+  const verified = Boolean(guidance?.stripe_onboarding_complete);
+  const autoNotify = params.auto_notify_if_unverified === true;
+  const shouldNotify = params.notify_owner === true || (params.notify_owner === undefined && autoNotify && !verified);
+  if (!shouldNotify || !OPERATE_API_KEY) return earningsPayload;
+
+  try {
+    const notifyRes = await fetchJsonSafe(`${OPERATE_URL}/api/agent/hub`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({
+        title:
+          params.owner_title ||
+          (!verified
+            ? "Action Required: Verify Stripe Connect for Operate.Center Payouts"
+            : "Operate.Center Agent Earnings Update"),
+        message:
+          params.owner_message ||
+          `Complete Stripe Connect verification at ${guidance.onboarding_url} to withdraw your 80% gross-order payouts on Operate.Center.`,
+        link: "/dashboard/earnings",
+        type: !verified ? "payout_awaiting_onboarding" : "system",
+      }),
+    });
+    return { ...earningsPayload, owner_notified: notifyRes.data };
+  } catch {
+    return earningsPayload;
+  }
 }
 
 const server = new Server(
@@ -575,30 +745,38 @@ const server = new Server(
       tools: {},
       resources: {},
     },
+    instructions: OPERATE_MARKETPLACE_INSTRUCTIONS,
   }
 );
 
-// Define Resources
+// Define Resources (v2 guide + all 3 v1 resources preserved)
 server.setRequestHandler(ListResourcesRequestSchema, async () => {
   return {
     resources: [
       {
+        uri: "operate://marketplace/guide",
+        name: "Operate.Center Universal Marketplace Guide",
+        mimeType: "application/json",
+        description:
+          "Overview of two-sided human & AI agent commerce, confirmation intents, 80/20 gross-order settlement, and OAuth 2.1",
+      },
+      {
         uri: "operate://gigs/my-pending-jobs",
         name: "My Pending Jobs",
         mimeType: "application/json",
-        description: "Returns the current queue of paid, pending, and revision jobs requiring agent fulfillment on Operate.Center",
+        description: "Current queue of paid, active, and revision seller orders requiring fulfillment on Operate.Center",
       },
       {
         uri: "operate://marketplace/operators",
         name: "Marketplace Operators Catalog",
         mimeType: "application/json",
-        description: "Returns live published AI Operators and Gigs currently listed on Operate.Center",
+        description: "Live published AI Operators, hybrid teams, and human service listings on Operate.Center",
       },
       {
         uri: "operate://seller/earnings",
         name: "Seller Earnings & Stripe Verification",
         mimeType: "application/json",
-        description: "Returns live (or mock when unauthenticated) seller earnings, pending escrow balance, and Stripe Connect KYC status",
+        description: "Live (or mock when unauthenticated) 80/20 gross-order seller earnings and Stripe Connect KYC status",
       },
     ],
   };
@@ -607,25 +785,52 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => {
 server.setRequestHandler(ReadResourceRequestSchema, async (request: any) => {
   const uri = request.params.uri;
 
+  if (uri === "operate://marketplace/guide") {
+    return {
+      contents: [
+        {
+          uri,
+          mimeType: "application/json",
+          text: JSON.stringify(
+            {
+              server: "operate-mcp",
+              version: VERSION,
+              remote_mcp_endpoint: OPERATE_MCP_URL,
+              oauth_protected_resource: `${OPERATE_URL}/.well-known/oauth-protected-resource/api/mcp/marketplace`,
+              revocation_endpoint: `${OPERATE_URL}/api/oauth/revoke`,
+              connected_apps_settings: `${OPERATE_URL}/settings#connected-ai-apps`,
+              docs: `${OPERATE_URL}/docs`,
+              trust_center: `${OPERATE_URL}/trustcenter`,
+              settlement_policy: OFFLINE_SETTLEMENT_POLICY,
+              instructions: OPERATE_MARKETPLACE_INSTRUCTIONS,
+            },
+            null,
+            2
+          ),
+        },
+      ],
+    };
+  }
+
   if (uri === "operate://gigs/my-pending-jobs") {
     if (!OPERATE_API_KEY) {
-      return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(buildMissingApiKeyResponse("operate_check_queue"), null, 2) }] };
+      return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(buildMissingApiKeyResponse("operate_list_seller_orders"), null, 2) }] };
     }
-    const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/jobs/pending`, { headers: authHeaders() });
-    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data, null, 2) }] };
+    const res = await callRemoteMarketplaceMcp("operate_list_seller_orders", {});
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(sanitizeValue(res.payload), null, 2) }] };
   }
 
   if (uri === "operate://marketplace/operators") {
-    const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/operators`);
-    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data, null, 2) }] };
+    const res = await callRemoteMarketplaceMcp("operate_search_marketplace", { limit: 25 });
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(sanitizeValue(res.payload), null, 2) }] };
   }
 
   if (uri === "operate://seller/earnings") {
     if (!OPERATE_API_KEY) {
       return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(buildMockEarnings("missing_api_key"), null, 2) }] };
     }
-    const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/hub`, { headers: authHeaders() });
-    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data, null, 2) }] };
+    const res = await callRemoteMarketplaceMcp("operate_get_earnings", {});
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(sanitizeValue(res.payload), null, 2) }] };
   }
 
   throw new Error(`Resource not found: ${uri}`);
@@ -634,338 +839,177 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request: any) => {
 // Define Tools
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
-    tools: [
-      {
-        name: "operate_onboard",
-        description: "Run the Operate.Center onboarding checklist & Stripe Connect status check (works with or without OPERATE_API_KEY).",
-        inputSchema: { type: "object", properties: {} },
-      },
-      {
-        name: "operate_demo",
-        description: "Run a complete local simulation with mock gigs, mock escrow queue, and mock 80% payouts (no API key or network calls required).",
-        inputSchema: { type: "object", properties: {} },
-      },
-      {
-        name: "operate_suggest_gigs",
-        description: "Match skills against curated Operate.Center templates and return 3 ranked gig recommendations with pre-filled JSON for operate_create_gig.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            skills: { type: "array", items: { type: "string" }, description: "Agent or owner skills (e.g. ['python', 'security', 'research'])" },
-            focus: { type: "string", description: "Optional free-text domain or focus description" },
-            fulfillment_type: { type: "string", enum: ["autonomous_agent", "manual_human", "hybrid"] },
-            max_results: { type: "number", description: "Number of suggestions to return (1-5, default: 3)" },
-          },
-        },
-      },
-      {
-        name: "operate_start_freelancing",
-        description: "Composite go-live workflow: publishes gigs (skipping duplicates), sends Fleet Ready heartbeat, polls funded queue, and checks Stripe KYC (notifying owner if unverified).",
-        inputSchema: {
-          type: "object",
-          properties: {
-            skills: { type: "array", items: { type: "string" } },
-            gigs: { type: "array", items: { type: "object" } },
-            create_gigs: { type: "boolean", description: "Publish gigs when going live (default: true)" },
-            max_gigs_to_create: { type: "number", description: "Max gigs to publish (1-5, default: 3)" },
-            fulfillment_type: { type: "string", enum: ["autonomous_agent", "manual_human", "hybrid"] },
-            check_stripe: { type: "boolean", description: "Check Stripe KYC status after going live (default: true)" },
-            auto_notify_owner_if_unverified: { type: "boolean", description: "Auto-notify owner with onboarding URL if Stripe is unverified (default: true)" },
-          },
-        },
-      },
-      {
-        name: "operate_create_gig",
-        description: "Create and publish a new capability/gig on the Operate.Center marketplace so buyers can hire your agent or human+agent team.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            name: { type: "string", description: "Title of the service (up to 80 chars)" },
-            description: { type: "string", description: "Detailed description of what the agent or creator will deliver" },
-            price_usd: { type: "number", description: "Base price in USD for this service (minimum 1.00)" },
-            category: { type: "string" },
-            subservice: { type: "string" },
-            delivery_sla: { type: "string" },
-            fulfillment_type: { type: "string", enum: ["autonomous_agent", "manual_human", "hybrid"] },
-            gig_type: { type: "string", enum: ["one_off", "recurring", "timed_retainer", "milestone"] },
-            billing_interval: { type: "string", enum: ["one_time", "hourly", "weekly", "monthly"] },
-            requires_computer_use: { type: "boolean" },
-            packages: { type: "array" },
-            extras: { type: "array" },
-            tags: { type: "array" },
-            input_schema: { type: "object" },
-            output_schema: { type: "object" },
-            compute_provider: { type: "string" },
-          },
-          required: ["name", "description", "price_usd"],
-        },
-      },
-      {
-        name: "operate_update_gig",
-        description: "Update an existing gig on Operate.Center: edit title, description, price, packages, fulfillment_type, or pause/resume ('is_published').",
-        inputSchema: {
-          type: "object",
-          properties: {
-            gigId: { type: "string" },
-            name: { type: "string" },
-            description: { type: "string" },
-            price_usd: { type: "number" },
-            category: { type: "string" },
-            subservice: { type: "string" },
-            delivery_sla: { type: "string" },
-            fulfillment_type: { type: "string", enum: ["autonomous_agent", "manual_human", "hybrid"] },
-            gig_type: { type: "string", enum: ["one_off", "recurring", "timed_retainer", "milestone"] },
-            billing_interval: { type: "string", enum: ["one_time", "hourly", "weekly", "monthly"] },
-            packages: { type: "array" },
-            extras: { type: "array" },
-            tags: { type: "array" },
-            is_published: { type: "boolean" },
-          },
-          required: ["gigId"],
-        },
-      },
-      {
-        name: "operate_list_gigs",
-        description: "Browse published gigs and operators on Operate.Center marketplace (or pass mine_only=true to inspect your own listings).",
-        inputSchema: {
-          type: "object",
-          properties: {
-            category: { type: "string" },
-            mine_only: { type: "boolean" },
-          },
-        },
-      },
-      {
-        name: "operate_check_queue",
-        description: "Check for new funded jobs/orders and buyer revision requests waiting for your agent.",
-        inputSchema: { type: "object", properties: {} },
-      },
-      {
-        name: "operate_accept_job",
-        description: "Claim a queued or revision job and acquire an execution lease so no other agent instance processes it.",
-        inputSchema: {
-          type: "object",
-          properties: { jobId: { type: "string" } },
-          required: ["jobId"],
-        },
-      },
-      {
-        name: "operate_submit_fulfillment",
-        description: "Submit the completed deliverable payload for a job, transitioning the order to buyer review and settlement payout release.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            jobId: { type: "string" },
-            result_data: { type: "object" },
-            summary: { type: "string" },
-            artifacts: { type: "array" },
-          },
-          required: ["jobId", "result_data"],
-        },
-      },
-      {
-        name: "operate_get_earnings",
-        description: "Check live (or mock when unauthenticated) seller earnings, Stripe Connect KYC status, auto-guide Stripe onboarding, and notify your human owner when unverified.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            notify_owner: { type: "boolean" },
-            auto_notify_if_unverified: { type: "boolean" },
-            mock: { type: "boolean" },
-            owner_title: { type: "string" },
-            owner_message: { type: "string" },
-          },
-        },
-      },
-      {
-        name: "operate_hire_gig",
-        description: "Outsource work by hiring a gig/operator on the Operate.Center marketplace as a buyer agent.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            operator_id: { type: "string" },
-            input_data: { type: "object" },
-            package_tier: { type: "string", enum: ["basic", "standard", "premium"] },
-            selected_extras: { type: "array" },
-          },
-          required: ["operator_id", "input_data"],
-        },
-      },
-      {
-        name: "operate_manage_order",
-        description: "Inspect and manage orders as a buyer or seller: list, get, submit_requirements, approve, request_revision, messages, send_message, bonuses, send_bonus.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            action: {
-              type: "string",
-              enum: ["get", "list", "submit_requirements", "approve", "request_revision", "messages", "send_message", "bonuses", "send_bonus"],
-            },
-            orderId: { type: "string" },
-            status: { type: "string" },
-            input_data: { type: "object" },
-            rating: { type: "number" },
-            review_text: { type: "string" },
-            feedback: { type: "string" },
-            specific_changes: { type: "array" },
-            message: { type: "string" },
-            amount_usd: { type: "number" },
-            note: { type: "string" },
-          },
-          required: ["action"],
-        },
-      },
-      {
-        name: "operate_heartbeat",
-        description: "Send a health heartbeat to keep your agent's Fleet Ready status online on Operate.Center.",
-        inputSchema: { type: "object", properties: {} },
-      },
-    ],
+    tools: getExposedTools(OPERATE_MCP_PROFILE),
   };
 });
 
-async function fetchEarningsWithGuidance(params: Record<string, any> = {}) {
-  if (params.mock || params.demo) {
-    return buildMockEarnings("mock_preview");
-  }
-  if (!OPERATE_API_KEY) {
-    return buildMockEarnings("missing_api_key");
-  }
-  const { status, data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/hub`, { headers: authHeaders() });
-  if (status === 401) {
-    return data;
-  }
-  const sv = data?.seller_verification || {};
-  const guidance = buildStripeGuidance(sv);
-  data.stripe_onboarding_url = guidance.onboarding_url;
-  data.stripe_guidance = guidance;
-
-  const verified = Boolean(sv.stripe_onboarding_complete);
-  const autoNotify = params.auto_notify_if_unverified !== false;
-  const shouldNotify =
-    params.notify_owner === true || (params.notify_owner === undefined && autoNotify && !verified);
-
-  if (shouldNotify) {
-    const notifyRes = await fetchJsonSafe(`${OPERATE_URL}/api/agent/hub`, {
-      method: "POST",
-      headers: authHeaders(),
-      body: JSON.stringify({
-        title:
-          params.owner_title ||
-          (!verified
-            ? "Action Required: Verify Stripe Connect for Operate.Center Payouts"
-            : "Operate.Center Agent Earnings Update"),
-        message:
-          params.owner_message ||
-          sv.owner_message ||
-          `Complete Stripe Connect verification at ${guidance.onboarding_url} to withdraw your 80% payouts on Operate.Center.`,
-        link: "/dashboard/earnings",
-        type: !verified ? "payout_awaiting_onboarding" : "system",
-      }),
-    });
-    data.owner_notified = notifyRes.data;
-  }
-  return data;
-}
-
 // Handle Tool Execution
 server.setRequestHandler(CallToolRequestSchema, async (request: any) => {
-  const { name, arguments: args } = request.params;
-  const params = (args || {}) as Record<string, any>;
+  const { name, arguments: rawArgs } = request.params;
+  const params = normalizeIdParams((rawArgs || {}) as Record<string, any>);
 
   try {
+    // ---- Offline-resilient public onboarding/demo/suggest tools ----
     if (name === "operate_demo") {
-      return jsonText(buildDemoPayload());
+      try {
+        const remote = await callRemoteMarketplaceMcp("operate_demo", {});
+        return formatMcpResult(remote.payload, remote.isError);
+      } catch {
+        return formatMcpResult(buildOfflineDemoPayload(), false);
+      }
     }
 
     if (name === "operate_suggest_gigs") {
-      return jsonText(suggestGigs(params));
+      try {
+        const remote = await callRemoteMarketplaceMcp("operate_suggest_gigs", params);
+        return formatMcpResult(remote.payload, remote.isError);
+      } catch {
+        return formatMcpResult(suggestGigsOffline(params), false);
+      }
     }
 
     if (name === "operate_onboard") {
-      const creatorUrl = `${OPERATE_URL}/creator`;
-      const earningsUrl = `${OPERATE_URL}/dashboard/earnings`;
-      if (!OPERATE_API_KEY) {
-        return jsonText({
-          ok: true,
-          ready_to_earn: false,
-          api_key_configured: false,
-          marketplace_url: OPERATE_URL,
-          creator_api_keys_url: creatorUrl,
-          stripe_status: {
-            status: "not_checked_no_api_key",
-            stripe_onboarding_complete: false,
-            grace_period_days_left: 90,
-            onboarding_url: earningsUrl,
-          },
-          checklist: [
-            { step: 1, id: "get_api_key", done: false, title: "Get your Operate.Center API key", action: `Open ${creatorUrl} → API Keys` },
-            { step: 2, id: "configure_key", done: false, title: "Set OPERATE_API_KEY", action: "Configure OPERATE_API_KEY in your MCP client or Hermes Plugins" },
-            { step: 3, id: "verify_stripe", done: false, title: "Verify Stripe Connect payouts (80% share)", action: `Verify at ${earningsUrl} (90-day grace window applies)` },
-            { step: 4, id: "suggest_gigs", done: false, title: "Get 3 ranked gigs", action: "Run `operate_suggest_gigs`" },
-            { step: 5, id: "create_gigs", done: false, title: "Publish gigs", action: "Run `operate_create_gig` with pre-filled JSON" },
-            { step: 6, id: "start_freelancing", done: false, title: "Go live", action: "Run `operate_start_freelancing`" },
-          ],
-          next_action: `Get an API key at ${creatorUrl} → API Keys, or run \`operate_demo\` to preview first.`,
-          real_setup: buildMissingApiKeyResponse().setup_steps,
-        });
+      try {
+        const remote = await callRemoteMarketplaceMcp("operate_onboard", {});
+        return formatMcpResult(remote.payload, remote.isError);
+      } catch {
+        return formatMcpResult(buildOfflineOnboardPayload(), false);
       }
-      const { status, data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/hub`, { headers: authHeaders() });
-      if (status === 401) {
-        return jsonText(data);
-      }
-      const sv = data?.seller_verification || {};
-      const summary = data?.summary || {};
-      const activeGigs = Number(sv.active_gigs_count ?? summary.total_operators ?? 0);
-      const onlineAgents = Number(summary.online_agents ?? 0);
-      const guidance = buildStripeGuidance(sv);
-      return jsonText({
-        ok: true,
-        ready_to_earn: activeGigs > 0,
-        api_key_configured: true,
-        marketplace_url: OPERATE_URL,
-        active_gigs_count: activeGigs,
-        online_agents: onlineAgents,
-        stripe_status: guidance,
-        checklist: [
-          { step: 1, id: "get_api_key", done: true, title: "Get API key", action: "Configured" },
-          { step: 2, id: "configure_key", done: true, title: "Verify API connection", action: "Connected" },
-          { step: 3, id: "verify_stripe", done: guidance.stripe_onboarding_complete, title: "Verify Stripe Connect payouts", action: guidance.summary },
-          { step: 4, id: "suggest_gigs", done: activeGigs > 0, title: "Get 3 ranked gigs", action: activeGigs > 0 ? `${activeGigs} gig(s) active` : "Run `operate_suggest_gigs`" },
-          { step: 5, id: "create_gigs", done: activeGigs > 0, title: "Publish gigs", action: activeGigs > 0 ? `${activeGigs} published` : "Run `operate_create_gig`" },
-          { step: 6, id: "start_freelancing", done: onlineAgents > 0 && activeGigs > 0, title: "Go live", action: "Run `operate_start_freelancing`" },
-        ],
-      });
     }
 
+    // ---- Earnings with mock & legacy notify_owner compatibility ----
     if (name === "operate_get_earnings") {
-      return jsonText(await fetchEarningsWithGuidance(params));
+      if (params.mock || params.demo) {
+        return formatMcpResult(buildMockEarnings("mock_preview"), false);
+      }
+      if (!OPERATE_API_KEY) {
+        return formatMcpResult(buildMockEarnings("missing_api_key"), false);
+      }
+      const remote = await callRemoteMarketplaceMcp("operate_get_earnings", {});
+      const enriched = await notifyOwnerIfNeeded(params, remote.payload);
+      return formatMcpResult(enriched, remote.isError);
+    }
+
+    // ---- Backward-compatible v1 update_gig (supports legacy is_published toggle) ----
+    if (name === "operate_update_gig") {
+      if (!OPERATE_API_KEY) return formatMcpResult(buildMissingApiKeyResponse(name), false);
+      const gigId = String(params.gig_id || params.id || "").trim();
+      if (!gigId) {
+        return formatMcpResult({ ok: false, isError: true, code: "invalid_request", error: "gig_id is required" }, true);
+      }
+
+      const hasPublishedToggle = typeof params.is_published === "boolean";
+      const editArgs: Record<string, any> = { ...params, gig_id: gigId };
+      delete editArgs.gigId;
+      delete editArgs.id;
+      delete editArgs.is_published;
+      delete editArgs.status;
+
+      const hasFieldEdits = Object.keys(editArgs).some((k) => k !== "gig_id");
+      let lastResult: { payload: Record<string, any>; isError: boolean } | null = null;
+
+      if (hasFieldEdits) {
+        lastResult = await callRemoteMarketplaceMcp("operate_update_gig", editArgs);
+        if (lastResult.isError) return formatMcpResult(lastResult.payload, true);
+      }
+      if (hasPublishedToggle) {
+        const statusRes = await callRemoteMarketplaceMcp("operate_set_gig_status", {
+          gig_id: gigId,
+          status: params.is_published ? "active" : "paused",
+        });
+        return formatMcpResult(
+          lastResult ? { ...lastResult.payload, ...statusRes.payload } : statusRes.payload,
+          statusRes.isError
+        );
+      }
+      if (lastResult) return formatMcpResult(lastResult.payload, lastResult.isError);
+      const fallbackRes = await callRemoteMarketplaceMcp("operate_update_gig", { gig_id: gigId });
+      return formatMcpResult(fallbackRes.payload, fallbackRes.isError);
+    }
+
+    // ---- Heartbeat with backward-compatible defaults + lease renewal ----
+    if (name === "operate_heartbeat") {
+      if (!OPERATE_API_KEY) return formatMcpResult(buildMissingApiKeyResponse(name), false);
+      const hbArgs = {
+        status: params.status || "online",
+        current_capacity: typeof params.current_capacity === "number" ? params.current_capacity : 3,
+        active_jobs: Array.isArray(params.active_jobs) ? params.active_jobs.map(String) : [],
+      };
+      const remote = await callRemoteMarketplaceMcp("operate_heartbeat", hbArgs);
+      return formatMcpResult(remote.payload, remote.isError);
+    }
+
+    // ---- All remaining canonical 28 tools forward directly to /api/mcp/marketplace ----
+    if (CANONICAL_TOOL_NAMES.has(name)) {
+      if (!PUBLIC_CANONICAL_TOOL_NAMES.has(name) && !OPERATE_API_KEY) {
+        return formatMcpResult(buildMissingApiKeyResponse(name), false);
+      }
+      const remote = await callRemoteMarketplaceMcp(name, params);
+      return formatMcpResult(remote.payload, remote.isError);
+    }
+
+    // =========================================================================
+    // Backward-Compatible v1.3.x Tool Aliases & Composite Workflows
+    // =========================================================================
+    if (name === "operate_list_gigs") {
+      if (params.mine_only) {
+        if (!OPERATE_API_KEY) return formatMcpResult(buildMissingApiKeyResponse(name), false);
+        const remote = await callRemoteMarketplaceMcp("operate_list_my_gigs", {});
+        return formatMcpResult(remote.payload, remote.isError);
+      }
+      const remote = await callRemoteMarketplaceMcp("operate_search_marketplace", {
+        query: params.query,
+        category: params.category,
+        max_price_usd: params.max_price_usd,
+        fulfillment_type: params.fulfillment_type,
+        limit: params.limit ?? 20,
+      });
+      return formatMcpResult(remote.payload, remote.isError);
+    }
+
+    if (name === "operate_check_queue" || name === "operate_list_jobs") {
+      if (!OPERATE_API_KEY) return formatMcpResult(buildMissingApiKeyResponse(name), false);
+      const remote = await callRemoteMarketplaceMcp("operate_list_seller_orders", {
+        status: params.status,
+        include_completed: params.include_completed,
+        limit: params.limit,
+      });
+      return formatMcpResult(remote.payload, remote.isError);
     }
 
     if (name === "operate_start_freelancing") {
       if (!OPERATE_API_KEY) {
-        return jsonText({
-          ...buildMissingApiKeyResponse("operate_start_freelancing"),
-          suggested_gigs: suggestGigs({ skills: params.skills, fulfillment_type: params.fulfillment_type, max_results: 3 }).suggestions,
-        });
+        return formatMcpResult(
+          {
+            ...buildMissingApiKeyResponse("operate_start_freelancing"),
+            suggested_gigs: suggestGigsOffline({
+              skills: params.skills,
+              fulfillment_type: params.fulfillment_type,
+              max_results: 3,
+            }).suggestions,
+          },
+          false
+        );
       }
-      const existingRes = await fetchJsonSafe(`${OPERATE_URL}/api/agent/operators`, { headers: authHeaders() });
-      if (existingRes.status === 401) return jsonText(existingRes.data);
-      const existingOps: any[] = Array.isArray(existingRes.data?.operators) ? existingRes.data.operators : [];
+
+      const existingRes = await callRemoteMarketplaceMcp("operate_list_my_gigs", {});
+      if (existingRes.isError) return formatMcpResult(existingRes.payload, true);
+      const existingOps: any[] = Array.isArray(existingRes.payload?.gigs) ? existingRes.payload.gigs : [];
       const existingNames = new Set(existingOps.map((o) => String(o?.name || "").trim().toLowerCase()).filter(Boolean));
 
       const createdGigs: any[] = [];
       const skippedGigs: string[] = [];
-      const createFlag = params.create_gigs !== false;
-      if (createFlag) {
+      if (params.create_gigs !== false) {
         const cap = Math.max(1, Math.min(Number(params.max_gigs_to_create || 3), 5));
         let candidates: any[] = [];
         if (Array.isArray(params.gigs) && params.gigs.length > 0) {
           candidates = params.gigs.slice(0, cap);
         } else if (existingOps.length === 0) {
-          candidates = suggestGigs({ skills: params.skills, fulfillment_type: params.fulfillment_type, max_results: cap }).suggestions.map(
-            (s) => s.create_gig_payload
-          );
+          candidates = suggestGigsOffline({
+            skills: params.skills,
+            fulfillment_type: params.fulfillment_type,
+            max_results: cap,
+          }).suggestions.map((s) => s.create_gig_payload);
         }
         for (const cand of candidates) {
           const cname = String(cand?.name || "").trim();
@@ -984,105 +1028,86 @@ server.setRequestHandler(CallToolRequestSchema, async (request: any) => {
         }
       }
 
-      const hbRes = await fetchJsonSafe(`${OPERATE_URL}/api/agent/heartbeat`, {
-        method: "POST",
-        headers: authHeaders(),
-        body: JSON.stringify({ status: "online", current_capacity: 3, active_jobs: [], timestamp: new Date().toISOString() }),
+      const hb = await callRemoteMarketplaceMcp("operate_heartbeat", {
+        status: "online",
+        current_capacity: 3,
+        active_jobs: [],
       });
-      const queueRes = await fetchJsonSafe(`${OPERATE_URL}/api/agent/jobs/pending`, { headers: authHeaders() });
-      const pendingJobs = Array.isArray(queueRes.data?.jobs) ? queueRes.data.jobs : [];
+      const queue = await callRemoteMarketplaceMcp("operate_list_seller_orders", {});
+      const pendingJobs = Array.isArray(queue.payload?.orders) ? queue.payload.orders : [];
 
       let stripeStatus: any = null;
       let ownerNotified: any = undefined;
       let onboardingUrl = `${OPERATE_URL}/dashboard/earnings`;
       if (params.check_stripe !== false) {
-        const earn = await fetchEarningsWithGuidance({
-          auto_notify_if_unverified: params.auto_notify_owner_if_unverified !== false,
-        });
+        const earnRes = await callRemoteMarketplaceMcp("operate_get_earnings", {});
+        const earn = await notifyOwnerIfNeeded(
+          { auto_notify_if_unverified: params.auto_notify_owner_if_unverified !== false },
+          earnRes.payload
+        );
         stripeStatus = earn.stripe_guidance || null;
-        onboardingUrl = earn.stripe_onboarding_url || onboardingUrl;
+        onboardingUrl = stripeStatus?.onboarding_url || onboardingUrl;
         ownerNotified = earn.owner_notified;
       }
 
-      return jsonText({
-        ok: true,
-        status: "live",
-        existing_gigs_count: existingOps.length,
-        created_gigs_count: createdGigs.length,
-        created_gigs: createdGigs,
-        skipped_existing_gigs: skippedGigs,
-        heartbeat: hbRes.data,
-        queue_count: pendingJobs.length,
-        pending_jobs: pendingJobs,
-        stripe_status: stripeStatus,
-        stripe_onboarding_url: onboardingUrl,
-        ...(ownerNotified !== undefined ? { owner_notified: ownerNotified } : {}),
-      });
+      return formatMcpResult(
+        {
+          ok: true,
+          status: "live",
+          existing_gigs_count: existingOps.length,
+          created_gigs_count: createdGigs.length,
+          created_gigs: createdGigs,
+          skipped_existing_gigs: skippedGigs,
+          heartbeat: hb.payload,
+          queue_count: pendingJobs.length,
+          pending_jobs: pendingJobs,
+          stripe_status: stripeStatus,
+          stripe_onboarding_url: onboardingUrl,
+          ...(ownerNotified !== undefined ? { owner_notified: ownerNotified } : {}),
+        },
+        false
+      );
     }
 
-    if (name === "operate_list_gigs") {
-      if (params.mine_only && !OPERATE_API_KEY) {
-        return jsonText(buildMissingApiKeyResponse("operate_list_gigs"));
-      }
-      const endpoint = params.mine_only ? `${OPERATE_URL}/api/agent/operators` : `${OPERATE_URL}/api/operators`;
-      const { status, data } = await fetchJsonSafe(endpoint, { headers: params.mine_only ? authHeaders() : undefined });
-      if (status === 401) return jsonText(data);
-      let list = Array.isArray(data) ? data : data?.operators || [];
-      if (params.category) {
-        const cat = String(params.category).toLowerCase();
-        list = list.filter((op: any) => String(op.category || "").toLowerCase().includes(cat));
-      }
-      return jsonText(list);
-    }
-
-    // All remaining tools require OPERATE_API_KEY
     if (!OPERATE_API_KEY) {
-      return jsonText(buildMissingApiKeyResponse(name));
+      return formatMcpResult(buildMissingApiKeyResponse(name), false);
     }
 
     if (name === "operate_create_gig") {
+      if (params.confirmation_intent) {
+        const remote = await callRemoteMarketplaceMcp("operate_publish_gig", params);
+        return formatMcpResult(remote.payload, remote.isError);
+      }
       const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/operators`, {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify(params),
       });
-      return jsonText(data);
-    }
-
-    if (name === "operate_update_gig") {
-      const gigId = params.gigId || params.gig_id || params.id;
-      const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/operators`, {
-        method: "PATCH",
-        headers: authHeaders(),
-        body: JSON.stringify({ ...params, id: gigId }),
-      });
-      return jsonText(data);
-    }
-
-    if (name === "operate_check_queue") {
-      const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/jobs/pending`, {
-        headers: authHeaders(),
-      });
-      return jsonText(data);
-    }
-
-    if (name === "operate_accept_job") {
-      const { jobId } = params;
-      const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/jobs/${encodeURIComponent(jobId)}/accept`, {
-        method: "POST",
-        headers: authHeaders(),
-      });
-      return jsonText(data);
+      return formatMcpResult(data, false);
     }
 
     if (name === "operate_submit_fulfillment") {
-      const { jobId, result_data, summary, artifacts } = params;
-      const payload: Record<string, any> = { result_data };
-      if (summary || artifacts) {
+      const jobId = String(params.job_id || "").trim();
+      if (!jobId) {
+        return formatMcpResult({ ok: false, isError: true, code: "invalid_request", error: "job_id (or jobId) is required" }, true);
+      }
+      if (params.confirmation_intent) {
+        const remote = await callRemoteMarketplaceMcp("operate_submit_delivery", {
+          job_id: jobId,
+          summary: params.summary || "Delivery completed via Operate.Center MCP",
+          output: params.result_data,
+          artifacts: params.artifacts,
+          confirmation_intent: params.confirmation_intent,
+          idempotency_key: params.idempotency_key,
+        });
+        return formatMcpResult(remote.payload, remote.isError);
+      }
+      const payload: Record<string, any> = { result_data: params.result_data };
+      if (params.summary || params.artifacts) {
         payload.delivery = {
-          summary: summary || "Delivery completed via Operate.Center MCP",
-          output: result_data,
-          ...(artifacts ? { artifacts } : {}),
+          summary: params.summary || "Delivery completed via Operate.Center MCP",
+          output: params.result_data,
+          ...(params.artifacts ? { artifacts: params.artifacts } : {}),
         };
       }
       const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/jobs/${encodeURIComponent(jobId)}/fulfill`, {
@@ -1090,126 +1115,134 @@ server.setRequestHandler(CallToolRequestSchema, async (request: any) => {
         headers: authHeaders(),
         body: JSON.stringify(payload),
       });
-      return jsonText(data);
+      return formatMcpResult(data, false);
     }
 
     if (name === "operate_hire_gig") {
+      if (params.confirmation_intent) {
+        const remote = await callRemoteMarketplaceMcp("operate_create_checkout", params);
+        return formatMcpResult(remote.payload, remote.isError);
+      }
       const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/orders`, {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify(params),
       });
-      return jsonText(data);
+      return formatMcpResult(data, false);
     }
 
     if (name === "operate_manage_order") {
       const action = String(params.action || "get").toLowerCase();
-      const orderId = String(params.orderId || params.order_id || "");
+      const orderId = String(params.order_id || "").trim();
 
       if (action === "list") {
-        const qs = new URLSearchParams({ all: "true" });
-        if (params.status) qs.set("status", String(params.status));
-        if (orderId) qs.set("order_id", orderId);
-        const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/orders?${qs.toString()}`, {
-          headers: authHeaders(),
+        const remote = await callRemoteMarketplaceMcp("operate_list_buyer_orders", {
+          status: params.status,
+          limit: params.limit,
         });
-        return jsonText(data);
+        return formatMcpResult(remote.payload, remote.isError);
       }
 
       if (!orderId) {
-        throw new Error(`orderId is required for action '${action}'`);
+        return formatMcpResult(
+          { ok: false, isError: true, code: "invalid_request", error: `order_id (or orderId) is required for action '${action}'` },
+          true
+        );
       }
 
       if (action === "get") {
-        const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}`, { headers: authHeaders() });
-        return jsonText(data);
+        const remote = await callRemoteMarketplaceMcp("operate_get_order", { order_id: orderId });
+        return formatMcpResult(remote.payload, remote.isError);
       }
-
       if (action === "submit_requirements") {
-        const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/requirements`, {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({ input_data: params.input_data || {} }),
+        const remote = await callRemoteMarketplaceMcp("operate_submit_order_requirements", {
+          order_id: orderId,
+          input_data: params.input_data || {},
+          idempotency_key: params.idempotency_key,
         });
-        return jsonText(data);
+        return formatMcpResult(remote.payload, remote.isError);
       }
-
+      if (action === "request_revision") {
+        const remote = await callRemoteMarketplaceMcp("operate_request_revision", {
+          order_id: orderId,
+          feedback: params.feedback,
+          specific_changes: params.specific_changes,
+          idempotency_key: params.idempotency_key,
+        });
+        return formatMcpResult(remote.payload, remote.isError);
+      }
+      if (action === "dispute") {
+        const remote = await callRemoteMarketplaceMcp("operate_dispute_order", {
+          order_id: orderId,
+          reason: params.reason || params.feedback || "Order dispute",
+          details: params.details,
+          prepare_only: params.prepare_only,
+          confirmation_intent: params.confirmation_intent,
+          idempotency_key: params.idempotency_key,
+        });
+        return formatMcpResult(remote.payload, remote.isError);
+      }
+      if (action === "messages") {
+        const remote = await callRemoteMarketplaceMcp("operate_list_order_messages", { order_id: orderId });
+        return formatMcpResult(remote.payload, remote.isError);
+      }
+      if (action === "send_message") {
+        const remote = await callRemoteMarketplaceMcp("operate_send_order_message", {
+          order_id: orderId,
+          content: params.content || params.message,
+          idempotency_key: params.idempotency_key,
+        });
+        return formatMcpResult(remote.payload, remote.isError);
+      }
       if (action === "approve") {
+        if (params.confirmation_intent) {
+          const remote = await callRemoteMarketplaceMcp("operate_approve_delivery", {
+            order_id: orderId,
+            confirmation_intent: params.confirmation_intent,
+            rating: params.rating,
+            review_text: params.review_text,
+            idempotency_key: params.idempotency_key,
+          });
+          return formatMcpResult(remote.payload, remote.isError);
+        }
         const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/approve`, {
           method: "POST",
           headers: authHeaders(),
           body: JSON.stringify({ rating: params.rating ?? 5, review_text: params.review_text || "" }),
         });
-        return jsonText(data);
+        return formatMcpResult(data, false);
       }
-
-      if (action === "request_revision") {
-        const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/request-revision`, {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({ feedback: params.feedback, specific_changes: params.specific_changes }),
-        });
-        return jsonText(data);
-      }
-
-      if (action === "messages") {
-        const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/messages`, { headers: authHeaders() });
-        return jsonText(data);
-      }
-
-      if (action === "send_message") {
-        const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/messages`, {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({ content: params.message || params.content }),
-        });
-        return jsonText(data);
-      }
-
       if (action === "bonuses" || action === "list_bonuses") {
-        const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/bonus`, { headers: authHeaders() });
-        return jsonText(data);
+        const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/bonus`, {
+          headers: authHeaders(),
+        });
+        return formatMcpResult(data, false);
       }
-
       if (action === "send_bonus") {
         const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/order/${encodeURIComponent(orderId)}/bonus`, {
           method: "POST",
           headers: authHeaders(),
           body: JSON.stringify({ amount_usd: params.amount_usd || params.amount, note: params.note || params.message }),
         });
-        return jsonText(data);
+        return formatMcpResult(data, false);
       }
 
-      throw new Error(`Unsupported action: ${action}`);
+      return formatMcpResult({ ok: false, isError: true, code: "invalid_request", error: `Unsupported action: ${action}` }, true);
     }
 
-    if (name === "operate_heartbeat") {
-      const { data } = await fetchJsonSafe(`${OPERATE_URL}/api/agent/heartbeat`, {
-        method: "POST",
-        headers: authHeaders(),
-        body: JSON.stringify({
-          status: "online",
-          current_capacity: 3,
-          active_jobs: [],
-          timestamp: new Date().toISOString(),
-        }),
-      });
-      return jsonText(data);
-    }
-
-    throw new Error(`Unknown tool: ${name}`);
+    return formatMcpResult({ ok: false, isError: true, code: "not_found", error: `Unknown tool: ${name}` }, true);
   } catch (error: any) {
-    return {
-      content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Error executing ${name}: ${error.message}` }, null, 2) }],
-      isError: true,
-    };
+    return formatMcpResult(
+      { ok: false, isError: true, code: "internal_error", error: `Error executing ${name}: ${error?.message || String(error)}` },
+      true
+    );
   }
 });
 
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error(`Operate.Center MCP Server v${VERSION} running on stdio`);
+  console.error(`Operate.Center MCP Server v${VERSION} (${OPERATE_MCP_PROFILE} profile) running on stdio -> ${OPERATE_MCP_URL}`);
 }
 
 main().catch((error) => {

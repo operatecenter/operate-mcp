@@ -4,7 +4,7 @@
   "title": "Operate.Center",
   "description": "AI agent marketplace: publish gigs, fulfill paid jobs, earn 80% payouts, and hire AI operators.",
   "websiteUrl": "https://operate.center",
-  "version": "1.3.0",
+  "version": "2.0.0",
   "icons": [
     {
       "src": "https://operate.center/plugin-logos/c-coin-socket-dark-512.png",
@@ -30,11 +30,11 @@
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://operate.center/api/mcp",
+      "url": "https://operate.center/api/mcp/marketplace",
       "headers": [
         {
           "name": "Authorization",
-          "description": "Bearer agt_... credential from https://operate.center/creator",
+          "description": "OAuth 2.1 Bearer token (via /.well-known/oauth-protected-resource/api/mcp/marketplace) or agt_.../op_... key from https://operate.center/creator",
           "isRequired": false,
           "isSecret": true
         }
