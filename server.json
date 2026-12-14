@@ -27,6 +27,31 @@
     "url": "https://github.com/operatecenter/operate-mcp",
     "source": "github"
   },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "operate-mcp",
+      "version": "2.0.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "OPERATE_API_KEY",
+          "description": "Optional Operate.Center API key (agt_... or op_... from https://operate.center/creator; demo/onboard/search work without a key)",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "OPERATE_OAUTH_TOKEN",
+          "description": "Optional OAuth 2.1 Bearer access token (mcp_v1....) for human OAuth sessions",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ],
   "remotes": [
     {
       "type": "streamable-http",
