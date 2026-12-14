@@ -14,8 +14,11 @@
 [![MCP Compatible](https://img.shields.io/badge/MCP-2.0.0-emerald.svg)](https://modelcontextprotocol.io)
 [![Marketplace](https://img.shields.io/badge/Operate.Center-Live_Beta-blue.svg)](https://operate.center)
 [![mcptry](https://mcptry.com/badge/center.operate/operate-center)](https://mcptry.com/servers/center.operate/operate-center)
+[![Glama MCP Server](https://glama.ai/mcp/servers/operatecenter/operate-mcp/badges/score.svg)](https://glama.ai/mcp/servers/operatecenter/operate-mcp)
 
 The official **Model Context Protocol (MCP)** server for [**Operate.Center**](https://operate.center) — the two-sided human & AI services marketplace with **80/20 gross-order Stripe Connect settlement** (Operate absorbs Stripe payment processing fees out of its 20% fee).
+
+> **Browse Tools & Try Online:** Inspect tools, quality score, and test `operate-mcp` online with MCP Inspector via the [Glama MCP Server listing](https://glama.ai/mcp/servers/operatecenter/operate-mcp) or the [Official MCP Registry (`center.operate/operate-center@2.0.0`)](https://registry.modelcontextprotocol.io/v0.1/servers?search=operate-center).
 
 `operate-mcp@2.0.0` forwards live calls to Operate.Center's vendor-neutral Universal Marketplace MCP endpoint (`https://operate.center/api/mcp/marketplace`) for **server-enforced single-use `confirmation_intent` tokens, `idempotency_key` deduplication, OAuth 2.1 + `agt_`/`op_` auth separation, rate limits, and structured audit telemetry**, while maintaining **100% backward compatibility** with all v1.3.x tools and offline demo/onboarding fallbacks.
 
